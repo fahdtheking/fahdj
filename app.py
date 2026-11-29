@@ -131,6 +131,10 @@ graph=g.compile()
 async def health():
     return {"ok":True,"service":"tradebridge-shadow-agents","version":"0.2.0","agent_count":9,"stateless":True,"mode":"shadow"}
 
+@app.get("/")
+async def root():
+    return await health()
+
 @app.post("/api/shadow-runs")
 async def shadow_run(request: Request):
     if not SECRET: raise HTTPException(503,"TRADEBRIDGE_SHARED_SECRET is not configured")
