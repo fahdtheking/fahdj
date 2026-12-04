@@ -64,7 +64,14 @@ async def root() -> dict[str, Any]:
 @health_app.get("/health")
 async def health() -> dict[str, Any]:
     await redis_client.ping()
-    return {"ok": True, "service": "fahed-portfolio-chat", "socket_io": True, "redis": "ok"}
+    return {
+        "ok": True,
+        "service": "fahed-portfolio-chat",
+        "socket_io": True,
+        "redis": "ok",
+        "ingest_url": PORTFOLIO_INGEST_URL,
+        "secret_fingerprint": hashlib.sha256(SHARED_SECRET.encode("utf-8")).hexdigest()[:12],
+    }
 
 
 def sign_internal_body(raw_body: str, timestamp: str) -> str:
@@ -238,7 +245,7 @@ async def visitor_message(sid: str, data: Any) -> None:
             "text": text,
         })
     except httpx.HTTPStatusError as exc:
-        print("portfolio_chat_ingest_http_error", exc.response.status_code, exc.response.text[:400], flush=True)
+        print("portfolio_chat_ingest_http_error", exc.response.status_code, exc.response.text[:400], "is_new", is_new, "conversation_id", conversation_id, "ingest_url", PORTFOLIO_INGEST_URL, flush=True)
         await sio.emit("chat:error", {"message": "Message could not be delivered right now. Please try again."}, to=sid)
         return
     except (httpx.HTTPError, RuntimeError, ValueError, redis.RedisError) as exc:
