@@ -219,8 +219,19 @@ async def visitor_publish(sid: str, data: Any) -> None:
     if not claims:
         await sio.emit("chat:error", {"message": "Message could not be broadcast. Please reconnect and retry."}, to=sid)
         return
-    if claims.get("conversation_id") != session.get("conversation_id"):
+    conversation_id = claims.get("conversation_id")
+    try:
+        conversation_id = str(uuid.UUID(str(conversation_id)))
+    except (ValueError, TypeError, AttributeError):
         return
+    if session.get("conversation_id") != conversation_id:
+        await sio.save_session(sid, {
+            "role": "visitor",
+            "ip": session.get("ip", "unknown"),
+            "conversation_id": conversation_id,
+        })
+        await sio.enter_room(sid, room_for(conversation_id))
+        await mark_visitor_online(conversation_id, sid)
     message = claims.get("message")
     if not isinstance(message, dict) or message.get("sender") != "visitor":
         return
