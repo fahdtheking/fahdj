@@ -98,7 +98,7 @@ async def call_portfolio(payload: dict[str, Any]) -> dict[str, Any]:
         "x-chat-signature": signature,
     }
     async with httpx.AsyncClient(timeout=httpx.Timeout(9.0, connect=4.0)) as client:
-        response = await client.post(INGEST_URL, content=raw_body.encode("utf-8"), headers=headers)
+        response = await client.post(PORTFOLIO_INGEST_URL, content=raw_body.encode("utf-8"), headers=headers)
         response.raise_for_status()
         result = response.json()
         if not isinstance(result, dict):
