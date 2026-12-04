@@ -110,6 +110,9 @@ async def call_portfolio(payload: dict[str, Any]) -> dict[str, Any]:
     signature = sign_internal_body(raw_body, timestamp)
     headers = {
         "content-type": "application/json",
+        "origin": PORTFOLIO_ORIGIN,
+        "referer": PORTFOLIO_ORIGIN + "/",
+        "user-agent": "Mozilla/5.0 (compatible; FahedPortfolioChat/1.0)",
         "x-chat-timestamp": timestamp,
         "x-chat-signature": signature,
     }
