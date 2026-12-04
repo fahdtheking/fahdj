@@ -238,11 +238,11 @@ async def visitor_message(sid: str, data: Any) -> None:
             "text": text,
         })
     except httpx.HTTPStatusError as exc:
-        print("portfolio_chat_ingest_http_error", exc.response.status_code, exc.response.text[:400])
+        print("portfolio_chat_ingest_http_error", exc.response.status_code, exc.response.text[:400], flush=True)
         await sio.emit("chat:error", {"message": "Message could not be delivered right now. Please try again."}, to=sid)
         return
     except (httpx.HTTPError, RuntimeError, ValueError, redis.RedisError) as exc:
-        print("portfolio_chat_delivery_error", type(exc).__name__, str(exc)[:240])
+        print("portfolio_chat_delivery_error", type(exc).__name__, str(exc)[:240], flush=True)
         await sio.emit("chat:error", {"message": "Message could not be delivered right now. Please try again."}, to=sid)
         return
 
@@ -299,11 +299,11 @@ async def visitor_resume(sid: str, data: Any) -> None:
             "visitor_token_hash": token_hash,
         })
     except httpx.HTTPStatusError as exc:
-        print("portfolio_chat_history_http_error", exc.response.status_code, exc.response.text[:400])
+        print("portfolio_chat_history_http_error", exc.response.status_code, exc.response.text[:400], flush=True)
         await sio.emit("chat:error", {"message": "Could not restore this conversation. Please try again."}, to=sid)
         return
     except (httpx.HTTPError, RuntimeError, ValueError, redis.RedisError) as exc:
-        print("portfolio_chat_history_error", type(exc).__name__, str(exc)[:240])
+        print("portfolio_chat_history_error", type(exc).__name__, str(exc)[:240], flush=True)
         await sio.emit("chat:error", {"message": "Could not restore this conversation. Please try again."}, to=sid)
         return
     await sio.save_session(sid, {
@@ -338,11 +338,11 @@ async def admin_reply(sid: str, data: Any) -> None:
             "text": text,
         })
     except httpx.HTTPStatusError as exc:
-        print("portfolio_chat_reply_http_error", exc.response.status_code, exc.response.text[:400])
+        print("portfolio_chat_reply_http_error", exc.response.status_code, exc.response.text[:400], flush=True)
         await sio.emit("chat:error", {"message": "Reply could not be delivered. Please try again."}, to=sid)
         return
     except (httpx.HTTPError, RuntimeError, ValueError, redis.RedisError) as exc:
-        print("portfolio_chat_reply_error", type(exc).__name__, str(exc)[:240])
+        print("portfolio_chat_reply_error", type(exc).__name__, str(exc)[:240], flush=True)
         await sio.emit("chat:error", {"message": "Reply could not be delivered. Please try again."}, to=sid)
         return
     message = result.get("message", {})
