@@ -24,6 +24,7 @@ Required environment variables:
 - `PORTFOLIO_ORIGIN` — public portfolio origin.
 - `PORTFOLIO_INGEST_URL` — portfolio's signed ingest endpoint.
 - `PORTFOLIO_CHAT_SHARED_SECRET` — random shared secret. Configure it in Render only; never commit it.
+- `REDIS_URL` — Render Key Value internal URL for the Frankfurt Redis-compatible instance.
 
 ## Local run
 
@@ -36,6 +37,10 @@ export PORTFOLIO_ORIGIN='http://localhost:8000'
 export PORTFOLIO_INGEST_URL='http://localhost:8000/api/chat/ingest'
 uvicorn chat_server:application --reload
 ```
+
+## Redis responsibilities
+
+Redis (Render Key Value / Valkey) is used for Socket.IO's cross-instance pub/sub adapter, visitor presence, per-IP rate limits and one-time admin-ticket replay prevention. Its free instance is ephemeral; Postgres remains the source of truth for every conversation and message.
 
 ## Operational note
 
