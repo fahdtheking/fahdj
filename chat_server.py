@@ -9,11 +9,11 @@ import re
 import secrets
 import time
 import uuid
-from collections import defaultdict, deque
 from typing import Any
 
 import httpx
 import socketio
+import redis.asyncio as redis
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
@@ -23,11 +23,24 @@ PORTFOLIO_INGEST_URL = os.getenv(
     PORTFOLIO_ORIGIN + "/api/chat/ingest",
 )
 SHARED_SECRET = os.getenv("PORTFOLIO_CHAT_SHARED_SECRET", "")
+REDIS_URL = os.getenv("REDIS_URL", "")
 
 if len(SHARED_SECRET) < 48:
     raise RuntimeError("PORTFOLIO_CHAT_SHARED_SECRET must be a long random secret")
+if not REDIS_URL.startswith(("redis://", "rediss://")):
+    raise RuntimeError("REDIS_URL must be a Render Key Value connection URL")
+
+redis_client = redis.from_url(
+    REDIS_URL,
+    decode_responses=True,
+    socket_connect_timeout=4,
+    socket_timeout=4,
+    health_check_interval=30,
+    max_connections=40,
+)
 
 sio = socketio.AsyncServer(
+    client_manager=socketio.AsyncRedisManager(REDIS_URL, channel="fahed_portfolio_chat"),
     async_mode="asgi",
     cors_allowed_origins=[PORTFOLIO_ORIGIN],
     logger=False,
@@ -39,9 +52,8 @@ sio = socketio.AsyncServer(
 health_app = FastAPI(title="Portfolio Socket.IO Chat", docs_url=None, redoc_url=None)
 application = socketio.ASGIApp(sio, other_asgi_app=health_app)
 
-# Per-process abuse guard. Durable conversations/messages live in Hatchable Postgres.
-RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
-USED_TICKETS: dict[str, float] = {}
+# Redis holds only ephemeral coordination state. Postgres remains the durable message store.
+ONLINE_TTL_SECONDS = 180
 
 
 @health_app.get("/")
@@ -51,7 +63,8 @@ async def root() -> dict[str, Any]:
 
 @health_app.get("/health")
 async def health() -> dict[str, Any]:
-    return {"ok": True, "service": "fahed-portfolio-chat", "socket_io": True}
+    await redis_client.ping()
+    return {"ok": True, "service": "fahed-portfolio-chat", "socket_io": True, "redis": "ok"}
 
 
 def sign_internal_body(raw_body: str, timestamp: str) -> str:
@@ -59,7 +72,7 @@ def sign_internal_body(raw_body: str, timestamp: str) -> str:
     return hmac.new(SHARED_SECRET.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
-def verify_admin_ticket(ticket: str) -> dict[str, Any] | None:
+async def verify_admin_ticket(ticket: str) -> dict[str, Any] | None:
     try:
         encoded, supplied = ticket.split(".", 1)
         expected = hmac.new(
@@ -76,14 +89,10 @@ def verify_admin_ticket(ticket: str) -> dict[str, Any] | None:
         if payload.get("role") != "admin" or float(payload.get("exp", 0)) < now:
             return None
         nonce = str(payload.get("nonce", ""))
-        if not nonce or nonce in USED_TICKETS:
+        if not nonce:
             return None
-        USED_TICKETS[nonce] = float(payload["exp"])
-        # Bound the in-memory replay cache.
-        for key, expiry in list(USED_TICKETS.items()):
-            if expiry < now:
-                USED_TICKETS.pop(key, None)
-        return payload
+        claimed = await redis_client.set(f"chat:admin-ticket:{nonce}", "1", ex=90, nx=True)
+        return payload if claimed else None
     except (ValueError, TypeError, KeyError, json.JSONDecodeError):
         return None
 
@@ -114,15 +123,30 @@ def clean_text(value: Any, limit: int) -> str:
     return value.strip()[:limit]
 
 
-def rate_allowed(ip: str) -> bool:
-    now = time.time()
-    bucket = RATE_BUCKETS[ip]
-    while bucket and bucket[0] < now - 60:
-        bucket.popleft()
-    if len(bucket) >= 8:
-        return False
-    bucket.append(now)
-    return True
+async def rate_allowed(ip: str) -> bool:
+    # Hash the IP so Redis keys don't contain raw network identifiers.
+    ip_key = hashlib.sha256(ip.encode("utf-8")).hexdigest()
+    key = f"chat:rate:{ip_key}"
+    count = await redis_client.incr(key)
+    if count == 1:
+        await redis_client.expire(key, 60)
+    return count <= 8
+
+
+async def mark_visitor_online(conversation_id: str, sid: str) -> None:
+    key = f"chat:presence:{conversation_id}"
+    await redis_client.sadd(key, sid)
+    await redis_client.expire(key, ONLINE_TTL_SECONDS)
+    await sio.emit("chat:presence", {"conversation_id": conversation_id, "online": True}, room="admins")
+
+
+async def mark_visitor_offline(conversation_id: str, sid: str) -> None:
+    key = f"chat:presence:{conversation_id}"
+    await redis_client.srem(key, sid)
+    remaining = await redis_client.scard(key)
+    if remaining == 0:
+        await redis_client.delete(key)
+        await sio.emit("chat:presence", {"conversation_id": conversation_id, "online": False}, room="admins")
 
 
 def room_for(conversation_id: str) -> str:
@@ -139,7 +163,7 @@ async def connect(sid: str, environ: dict[str, Any], auth: Any = None) -> bool |
     role = auth.get("role", "visitor")
     if role == "admin":
         ticket = auth.get("ticket")
-        claims = verify_admin_ticket(ticket) if isinstance(ticket, str) else None
+        claims = await verify_admin_ticket(ticket) if isinstance(ticket, str) else None
         if not claims:
             return False
         await sio.save_session(sid, {"role": "admin"})
@@ -153,7 +177,13 @@ async def connect(sid: str, environ: dict[str, Any], auth: Any = None) -> bool |
 
 @sio.event
 async def disconnect(sid: str) -> None:
-    return None
+    try:
+        session = await sio.get_session(sid)
+        conversation_id = session.get("conversation_id")
+        if conversation_id and session.get("role") == "visitor":
+            await mark_visitor_offline(conversation_id, sid)
+    except (KeyError, redis.RedisError):
+        return
 
 
 @sio.on("visitor:message")
@@ -164,7 +194,7 @@ async def visitor_message(sid: str, data: Any) -> None:
         return
 
     ip = str(session.get("ip", "unknown"))
-    if not rate_allowed(ip):
+    if not await rate_allowed(ip):
         await sio.emit("chat:error", {"message": "Please wait a moment before sending another message."}, to=sid)
         return
 
@@ -207,7 +237,12 @@ async def visitor_message(sid: str, data: Any) -> None:
             "is_new": is_new,
             "text": text,
         })
-    except (httpx.HTTPError, RuntimeError, ValueError):
+    except httpx.HTTPStatusError as exc:
+        print("portfolio_chat_ingest_http_error", exc.response.status_code, exc.response.text[:400])
+        await sio.emit("chat:error", {"message": "Message could not be delivered right now. Please try again."}, to=sid)
+        return
+    except (httpx.HTTPError, RuntimeError, ValueError, redis.RedisError) as exc:
+        print("portfolio_chat_delivery_error", type(exc).__name__, str(exc)[:240])
         await sio.emit("chat:error", {"message": "Message could not be delivered right now. Please try again."}, to=sid)
         return
 
@@ -219,6 +254,7 @@ async def visitor_message(sid: str, data: Any) -> None:
             "visitor_token": visitor_token,
         })
         await sio.enter_room(sid, room_for(conversation_id))
+    await mark_visitor_online(conversation_id, sid)
 
     message = result.get("message", {})
     await sio.emit(
@@ -262,7 +298,12 @@ async def visitor_resume(sid: str, data: Any) -> None:
             "conversation_id": conversation_id,
             "visitor_token_hash": token_hash,
         })
-    except (httpx.HTTPError, RuntimeError, ValueError):
+    except httpx.HTTPStatusError as exc:
+        print("portfolio_chat_history_http_error", exc.response.status_code, exc.response.text[:400])
+        await sio.emit("chat:error", {"message": "Could not restore this conversation. Please try again."}, to=sid)
+        return
+    except (httpx.HTTPError, RuntimeError, ValueError, redis.RedisError) as exc:
+        print("portfolio_chat_history_error", type(exc).__name__, str(exc)[:240])
         await sio.emit("chat:error", {"message": "Could not restore this conversation. Please try again."}, to=sid)
         return
     await sio.save_session(sid, {
@@ -272,6 +313,7 @@ async def visitor_resume(sid: str, data: Any) -> None:
         "visitor_token": visitor_token,
     })
     await sio.enter_room(sid, room_for(conversation_id))
+    await mark_visitor_online(conversation_id, sid)
     await sio.emit("chat:history", result, to=sid)
 
 
@@ -295,7 +337,12 @@ async def admin_reply(sid: str, data: Any) -> None:
             "conversation_id": conversation_id,
             "text": text,
         })
-    except (httpx.HTTPError, RuntimeError, ValueError):
+    except httpx.HTTPStatusError as exc:
+        print("portfolio_chat_reply_http_error", exc.response.status_code, exc.response.text[:400])
+        await sio.emit("chat:error", {"message": "Reply could not be delivered. Please try again."}, to=sid)
+        return
+    except (httpx.HTTPError, RuntimeError, ValueError, redis.RedisError) as exc:
+        print("portfolio_chat_reply_error", type(exc).__name__, str(exc)[:240])
         await sio.emit("chat:error", {"message": "Reply could not be delivered. Please try again."}, to=sid)
         return
     message = result.get("message", {})
