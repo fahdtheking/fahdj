@@ -64,6 +64,21 @@ async def root() -> dict[str, Any]:
 @health_app.get("/health")
 async def health() -> dict[str, Any]:
     await redis_client.ping()
+    probe_payload = {"action": "health_probe", "conversation_id": str(uuid.uuid4())}
+    raw = json.dumps(probe_payload, separators=(",", ":"))
+    timestamp = str(int(time.time()))
+    headers = {
+        "content-type": "application/json",
+        "origin": PORTFOLIO_ORIGIN,
+        "referer": PORTFOLIO_ORIGIN + "/",
+        "user-agent": "Mozilla/5.0 (compatible; FahedPortfolioChat/1.0)",
+        "x-chat-timestamp": timestamp,
+        "x-chat-signature": sign_internal_body(raw, timestamp),
+    }
+    async with httpx.AsyncClient(timeout=httpx.Timeout(9.0, connect=4.0)) as client:
+        home = await client.get(PORTFOLIO_ORIGIN + "/")
+        route_get = await client.get(PORTFOLIO_INGEST_URL)
+        probe_post = await client.post(PORTFOLIO_INGEST_URL, content=raw.encode("utf-8"), headers=headers)
     return {
         "ok": True,
         "service": "fahed-portfolio-chat",
@@ -71,6 +86,11 @@ async def health() -> dict[str, Any]:
         "redis": "ok",
         "ingest_url": PORTFOLIO_INGEST_URL,
         "secret_fingerprint": hashlib.sha256(SHARED_SECRET.encode("utf-8")).hexdigest()[:12],
+        "probe": {
+            "home": {"status": home.status_code, "body": home.text[:120]},
+            "route_get": {"status": route_get.status_code, "body": route_get.text[:120]},
+            "route_signed_post": {"status": probe_post.status_code, "body": probe_post.text[:180]},
+        },
     }
 
 
