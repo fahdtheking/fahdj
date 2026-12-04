@@ -1,0 +1,307 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import time
+import uuid
+from collections import defaultdict, deque
+from typing import Any
+
+import httpx
+import socketio
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+
+PORTFOLIO_ORIGIN = os.getenv("PORTFOLIO_ORIGIN", "https://fahed-jlassi.hatchable.site").rstrip("/")
+PORTFOLIO_INGEST_URL = os.getenv(
+    "PORTFOLIO_INGEST_URL",
+    PORTFOLIO_ORIGIN + "/api/chat/ingest",
+)
+SHARED_SECRET = os.getenv("PORTFOLIO_CHAT_SHARED_SECRET", "")
+
+if len(SHARED_SECRET) < 48:
+    raise RuntimeError("PORTFOLIO_CHAT_SHARED_SECRET must be a long random secret")
+
+sio = socketio.AsyncServer(
+    async_mode="asgi",
+    cors_allowed_origins=[PORTFOLIO_ORIGIN],
+    logger=False,
+    engineio_logger=False,
+    ping_interval=25,
+    ping_timeout=35,
+    max_http_buffer_size=16_384,
+)
+health_app = FastAPI(title="Portfolio Socket.IO Chat", docs_url=None, redoc_url=None)
+application = socketio.ASGIApp(sio, other_asgi_app=health_app)
+
+# Per-process abuse guard. Durable conversations/messages live in Hatchable Postgres.
+RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+USED_TICKETS: dict[str, float] = {}
+
+
+@health_app.get("/")
+async def root() -> dict[str, Any]:
+    return {"service": "fahed-portfolio-chat", "ok": True, "transport": "socket.io"}
+
+
+@health_app.get("/health")
+async def health() -> dict[str, Any]:
+    return {"ok": True, "service": "fahed-portfolio-chat", "socket_io": True}
+
+
+def sign_internal_body(raw_body: str, timestamp: str) -> str:
+    message = (timestamp + "." + raw_body).encode("utf-8")
+    return hmac.new(SHARED_SECRET.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def verify_admin_ticket(ticket: str) -> dict[str, Any] | None:
+    try:
+        encoded, supplied = ticket.split(".", 1)
+        expected = hmac.new(
+            SHARED_SECRET.encode("utf-8"),
+            encoded.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        supplied_bytes = base64.urlsafe_b64decode(supplied + "=" * (-len(supplied) % 4))
+        if not hmac.compare_digest(expected, supplied_bytes):
+            return None
+        payload_bytes = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        payload = json.loads(payload_bytes.decode("utf-8"))
+        now = time.time()
+        if payload.get("role") != "admin" or float(payload.get("exp", 0)) < now:
+            return None
+        nonce = str(payload.get("nonce", ""))
+        if not nonce or nonce in USED_TICKETS:
+            return None
+        USED_TICKETS[nonce] = float(payload["exp"])
+        # Bound the in-memory replay cache.
+        for key, expiry in list(USED_TICKETS.items()):
+            if expiry < now:
+                USED_TICKETS.pop(key, None)
+        return payload
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+
+async def call_portfolio(payload: dict[str, Any]) -> dict[str, Any]:
+    raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    timestamp = str(int(time.time()))
+    signature = sign_internal_body(raw_body, timestamp)
+    headers = {
+        "content-type": "application/json",
+        "x-chat-timestamp": timestamp,
+        "x-chat-signature": signature,
+    }
+    async with httpx.AsyncClient(timeout=httpx.Timeout(9.0, connect=4.0)) as client:
+        response = await client.post(INGEST_URL, content=raw_body.encode("utf-8"), headers=headers)
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise RuntimeError("Unexpected portfolio response")
+        return result
+
+
+def clean_text(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    # Preserve ordinary line breaks but remove control characters.
+    value = "".join(ch for ch in value if ch in "\n\t" or ord(ch) >= 32)
+    return value.strip()[:limit]
+
+
+def rate_allowed(ip: str) -> bool:
+    now = time.time()
+    bucket = RATE_BUCKETS[ip]
+    while bucket and bucket[0] < now - 60:
+        bucket.popleft()
+    if len(bucket) >= 8:
+        return False
+    bucket.append(now)
+    return True
+
+
+def room_for(conversation_id: str) -> str:
+    return "conversation:" + conversation_id
+
+
+@sio.event
+async def connect(sid: str, environ: dict[str, Any], auth: Any = None) -> bool | None:
+    origin = environ.get("HTTP_ORIGIN", "").rstrip("/")
+    if origin != PORTFOLIO_ORIGIN:
+        return False
+
+    auth = auth if isinstance(auth, dict) else {}
+    role = auth.get("role", "visitor")
+    if role == "admin":
+        ticket = auth.get("ticket")
+        claims = verify_admin_ticket(ticket) if isinstance(ticket, str) else None
+        if not claims:
+            return False
+        await sio.save_session(sid, {"role": "admin"})
+        await sio.enter_room(sid, "admins")
+        return None
+
+    remote = environ.get("REMOTE_ADDR") or "unknown"
+    await sio.save_session(sid, {"role": "visitor", "ip": remote})
+    return None
+
+
+@sio.event
+async def disconnect(sid: str) -> None:
+    return None
+
+
+@sio.on("visitor:message")
+async def visitor_message(sid: str, data: Any) -> None:
+    session = await sio.get_session(sid)
+    if session.get("role") != "visitor" or not isinstance(data, dict):
+        await sio.emit("chat:error", {"message": "This chat session is not available."}, to=sid)
+        return
+
+    ip = str(session.get("ip", "unknown"))
+    if not rate_allowed(ip):
+        await sio.emit("chat:error", {"message": "Please wait a moment before sending another message."}, to=sid)
+        return
+
+    text = clean_text(data.get("text"), 1500)
+    if not text:
+        await sio.emit("chat:error", {"message": "Write a message before sending."}, to=sid)
+        return
+
+    current = await sio.get_session(sid)
+    conversation_id = current.get("conversation_id")
+    visitor_token = current.get("visitor_token")
+    is_new = not conversation_id
+
+    if is_new:
+        visitor_name = clean_text(data.get("name"), 80)
+        visitor_email = clean_text(data.get("email"), 254)
+        if not visitor_name:
+            await sio.emit("chat:error", {"message": "Please enter your name first."}, to=sid)
+            return
+        if visitor_email and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", visitor_email):
+            await sio.emit("chat:error", {"message": "Enter a valid email address or leave it blank."}, to=sid)
+            return
+        conversation_id = str(uuid.uuid4())
+        visitor_token = secrets.token_urlsafe(32)
+    else:
+        if not isinstance(visitor_token, str) or len(visitor_token) < 24:
+            await sio.emit("chat:error", {"message": "Your chat session needs to be restarted. Refresh this page and start a new chat."}, to=sid)
+            return
+        visitor_name = ""
+        visitor_email = ""
+
+    token_hash = hashlib.sha256(visitor_token.encode("utf-8")).hexdigest()
+    try:
+        result = await call_portfolio({
+            "action": "visitor_message",
+            "conversation_id": conversation_id,
+            "visitor_token_hash": token_hash,
+            "visitor_name": visitor_name,
+            "visitor_email": visitor_email,
+            "is_new": is_new,
+            "text": text,
+        })
+    except (httpx.HTTPError, RuntimeError, ValueError):
+        await sio.emit("chat:error", {"message": "Message could not be delivered right now. Please try again."}, to=sid)
+        return
+
+    if is_new:
+        await sio.save_session(sid, {
+            "role": "visitor",
+            "ip": ip,
+            "conversation_id": conversation_id,
+            "visitor_token": visitor_token,
+        })
+        await sio.enter_room(sid, room_for(conversation_id))
+
+    message = result.get("message", {})
+    await sio.emit(
+        "chat:ack",
+        {
+            "conversation_id": conversation_id,
+            "visitor_token": visitor_token if is_new else None,
+            "message": message,
+        },
+        to=sid,
+    )
+    await sio.emit(
+        "chat:new_message",
+        {
+            "conversation_id": conversation_id,
+            "visitor_name": visitor_name or result.get("visitor_name", "Visitor"),
+            "visitor_email": visitor_email or result.get("visitor_email", ""),
+            "message": message,
+        },
+        room="admins",
+    )
+
+
+@sio.on("visitor:resume")
+async def visitor_resume(sid: str, data: Any) -> None:
+    session = await sio.get_session(sid)
+    if session.get("role") != "visitor" or not isinstance(data, dict):
+        return
+    conversation_id = data.get("conversation_id")
+    visitor_token = data.get("visitor_token")
+    try:
+        conversation_id = str(uuid.UUID(str(conversation_id)))
+    except (ValueError, TypeError, AttributeError):
+        return
+    if not isinstance(visitor_token, str) or len(visitor_token) < 24:
+        return
+    token_hash = hashlib.sha256(visitor_token.encode("utf-8")).hexdigest()
+    try:
+        result = await call_portfolio({
+            "action": "visitor_history",
+            "conversation_id": conversation_id,
+            "visitor_token_hash": token_hash,
+        })
+    except (httpx.HTTPError, RuntimeError, ValueError):
+        await sio.emit("chat:error", {"message": "Could not restore this conversation. Please try again."}, to=sid)
+        return
+    await sio.save_session(sid, {
+        "role": "visitor",
+        "ip": session.get("ip", "unknown"),
+        "conversation_id": conversation_id,
+        "visitor_token": visitor_token,
+    })
+    await sio.enter_room(sid, room_for(conversation_id))
+    await sio.emit("chat:history", result, to=sid)
+
+
+@sio.on("admin:reply")
+async def admin_reply(sid: str, data: Any) -> None:
+    session = await sio.get_session(sid)
+    if session.get("role") != "admin" or not isinstance(data, dict):
+        return
+    try:
+        conversation_id = str(uuid.UUID(str(data.get("conversation_id"))))
+    except (ValueError, TypeError, AttributeError):
+        await sio.emit("chat:error", {"message": "Invalid conversation."}, to=sid)
+        return
+    text = clean_text(data.get("text"), 1500)
+    if not text:
+        await sio.emit("chat:error", {"message": "Write a reply first."}, to=sid)
+        return
+    try:
+        result = await call_portfolio({
+            "action": "admin_reply",
+            "conversation_id": conversation_id,
+            "text": text,
+        })
+    except (httpx.HTTPError, RuntimeError, ValueError):
+        await sio.emit("chat:error", {"message": "Reply could not be delivered. Please try again."}, to=sid)
+        return
+    message = result.get("message", {})
+    event = {"conversation_id": conversation_id, "message": message}
+    await sio.emit("chat:message", event, room=room_for(conversation_id))
+    await sio.emit("chat:message", event, room="admins")
+
+
+# Render/uvicorn imports this ASGI application.
